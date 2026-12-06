@@ -729,7 +729,7 @@ body.playing #field{touch-action:none}
 #receptors .pad span{font-size:10px;font-weight:800;color:rgba(228,242,255,.45);letter-spacing:.06em;z-index:1}
 
 #field{contain:layout style;will-change:transform;transform:translateZ(0)}
-#notesLayer,#ribbonLayer{position:absolute;inset:0;pointer-events:none;contain:layout style}
+#notesLayer,#ribbonLayer{position:absolute;inset:0;pointer-events:none;contain:layout style;overflow:hidden}
 #ribbonLayer{z-index:2}
 #notesLayer{z-index:3}
 
@@ -6456,6 +6456,37 @@ function capTraceLanes(notes) {
   return notes;
 }
 
+/* ---------------- 한 롱노트는 한 방향으로만 미끄러진다 ----------------
+   한 체인이 2→3→2→3처럼 레인을 오가면 리본이 톱니처럼 꺾여 롱노트가 아니라
+   지그재그로 보인다 (민준 2026-12-06 제보: "네온비트 롱노트 꼬라지").
+   체인의 머리 레인에서 출발해 한 번 정한 방향으로만, 노드당 한 칸씩 움직이고
+   방향이 뒤집히는 노드는 직전 레인에 머문다 — 미끄러지는 롱노트는 그대로 두고
+   되돌아오는 꺾임만 없앤다. 노트의 시각·종류는 건드리지 않는다. */
+function smoothTraceLanes(notes) {
+  if (!notes || !notes.length) return notes;
+  var i = 0;
+  while (i < notes.length) {
+    if (notes[i].type !== 'trace') { i++; continue; }
+    var j = i;
+    while (j + 1 < notes.length && notes[j + 1].type === 'trace' &&
+           (notes[j + 1].t - notes[j].t) >= 0 && (notes[j + 1].t - notes[j].t) < TRACE_LINK) j++;
+    if (j > i) {
+      var prev = notes[i].lane, dir = 0;
+      for (var k = i + 1; k <= j; k++) {
+        var d = notes[k].lane - prev;
+        if (d === 0) continue;
+        var s = d > 0 ? 1 : -1;
+        if (dir === 0) dir = s;
+        if (s !== dir) { notes[k].lane = prev; continue; }   /* 되돌아가면 머문다 */
+        prev = clamp(prev + s, 0, 3);                        /* 한 칸씩만 */
+        notes[k].lane = prev;
+      }
+    }
+    i = j + 1;
+  }
+  return notes;
+}
+
 /* ---------------- build a chart from per-16th-slot features -------------
    S: onset strength, R: loudness, H: high-band (snare/hat) accent,
    P: dominant pitch (Hz), slot: seconds per 16th, phase: first beat time  */
@@ -6638,6 +6669,7 @@ function buildChartFromSlots(f, level) {
     notes.push({ t: times[i], lane: lanes[i], type: types[i] });
   }
   capTraceLanes(notes);
+  smoothTraceLanes(notes);
   return notes;
 }
 
@@ -7240,15 +7272,17 @@ function chartFor(track, level) {
        불러올 때 한 번 만든 차트를 계속 들고 있으므로 그대로 넘기면 1판에서
        붙은 hit/missed/released 가 2판까지 살아남아, 다시 들어오면 어떤 노트도
        판정되지 않고(터치가 먹통) 미스도 안 세어지는 버그가 된다(2026-12-03). */
-    return cc.map(function (n) { return { t: n.t, lane: n.lane, type: n.type }; });
+    return smoothTraceLanes(cc.map(function (n) { return { t: n.t, lane: n.lane, type: n.type }; }));
   }
   var set = CHARTS_DATA && CHARTS_DATA[track.id];
   if (!set && track.id === 'mega') set = MEGA_CHARTS;
   if (!set || !set.charts) return [];
   var c = set.charts[level] || [];
   /* fresh note objects every play: judging flags (hit/missed/el) must never leak
-     from one run into the next */
-  return c.map(function (n) { return { t: n[0] / 1000, lane: n[1], type: n[2] || 'tap' }; });
+     from one run into the next.  smoothTraceLanes() 는 미리 구워 둔 차트(내장 20곡
+     전부)의 지그재그 롱노트를 한 방향 미끄러짐으로 펴 준다 — 곡별 JSON 은 그대로
+     두고 매 판 읽을 때만 고친다. */
+  return smoothTraceLanes(c.map(function (n) { return { t: n[0] / 1000, lane: n[1], type: n[2] || 'tap' }; }));
 }
 
 async function prepareTrack(track, level) {
@@ -7376,7 +7410,7 @@ function spawnNote(n) {
   }
   el.classList.add('show');
   n.released = false;
-  if (n.type === 'trace' && n.prevTrace != null) {
+  if (n.type === 'trace' && n.prevNote) {
     var pr = getRib();
     applySkinVars(pr);
     pr.classList.add('show');
@@ -7426,11 +7460,19 @@ function placeNote(n, now) {
   var y = G.hitY - ((n.time - now) / G.approach) * (G.hitY + D);
   var x = laneCenter(n.lane) - D / 2;
   n.el.style.transform = 'translate3d(' + x.toFixed(1) + 'px,' + (y - D / 2).toFixed(1) + 'px,0)';
-  if (n.rib) {
+  if (n.rib && n.prevNote && !n.hit && !n.missed) {
     /* ribbon body keeps exactly the note's diameter, with capsule ends */
     var p = n.prevNote;
     var y1 = G.hitY - ((p.time - now) / G.approach) * (G.hitY + D);
     var x1 = laneCenter(p.lane), y2 = y, x2 = laneCenter(n.lane);
+    /* 판정선 밑으로는 리본을 뻗지 않는다. 예전엔 앞 노트가 판정선을 지나
+       아래로 내려간 만큼 리본의 아래 끝도 같이 내려가, 필드 최하단은 물론
+       안드로이드 내비게이션 바까지 뚫고 나갔다 (민준 2026-12-06 스크린샷).
+       지난 쪽 끝은 판정선에 붙여 두고 남은 길이만 줄인다. */
+    var floorY = G.hitY;
+    var tailPast = y2 > floorY + 0.5;   /* 꼬리 노트가 이미 판정선을 지났다 */
+    if (y1 > floorY) y1 = floorY;
+    if (y2 > floorY) y2 = floorY;
     var dx = x2 - x1, dy = y2 - y1;
     var len = Math.max(D, Math.sqrt(dx * dx + dy * dy));
     var ang = Math.atan2(dy, dx) * 180 / Math.PI;
@@ -7447,7 +7489,9 @@ function placeNote(n, now) {
     if (g.h !== hS) { g.h = hS; rb.style.height = hS; }
     var rS = (D / 2) + 'px';
     if (g.r !== rS) { g.r = rS; rb.style.borderRadius = rS; }
-    var opS = n.type === 'trace' && !n.hit ? '0.94' : '0.25';
+    /* 판정선 위에서 머리·꼬리가 겹쳐 버린 리본은 점 하나로 뭉치고, 꼬리가 이미
+       선을 지난 리본은 선 위에 가로 막대로 남으므로 둘 다 그리지 않는다 */
+    var opS = (tailPast || len <= D * 1.02) ? '0' : (n.type === 'trace' ? '0.94' : '0.25');
     if (g.o !== opS) { g.o = opS; rb.style.opacity = opS; }
     rb.style.transform = 'translate3d(' + x1.toFixed(1) + 'px,' + (y1 - D / 2).toFixed(1) + 'px,0) rotate(' + ang.toFixed(2) + 'deg)';
   }
@@ -7777,29 +7821,31 @@ async function startGame() {
     cn.hit = false; cn.missed = false; cn.released = false;
     cn.el = null; cn.rib = null;
   }
-  /* 리본(롱노트) 연결은 **같은 레인의 직전 트레이스**를 기준으로 잇는다.
-     예전엔 배열에서 바로 앞 원소가 트레이스일 때만 이었는데, 보스전 롱노트는
-     bossHoldOffsets()가 0.24초 간격 노드로 펼치면서 그 사이에 다른 레인의 노트가
-     끼어들어 리본이 중간중간 사라졌다 (민준 제보: "보스전 롱노트 끊겨서나와" —
-     53개 트레이스 노드 중 37개가 이어져야 하는데 16개만 이어졌다).
-     레인별로 마지막 트레이스를 기억해 0.6초 안이면 잇고, 아니면 끊는다. */
-  var lastTrace = {};
+  /* 리본(롱노트) 연결은 **체인의 바로 앞 트레이스 노드**에 잇는다.
+     예전엔 같은 레인의 마지막 트레이스를 기준으로 이었는데, 이 게임의 롱노트는
+     한 레인에서 옆 레인으로 미끄러지는(최대 3칸) 체인이라 2→3→2처럼 레인이
+     바뀌는 순간마다 중간 노드가 리본을 못 받아 판정선 위에 '맨 원' 하나로
+     동동 떠 있었고, 남은 노드끼리(0.5초 건너) 세로로 이어져 실제 경로와 다른
+     리본 두 개가 그려졌다 (민준 2026-12-06 제보: "네온비트 롱노트 꼬라지").
+     이제 시간상 바로 앞 트레이스(0.6초 이내)에 잇고, 사이에 다른 종류의 노트가
+     끼면 체인이 끊긴 것으로 본다 — 보스전처럼 노트를 미리 펼쳐 둔 차트는
+     bossPlayerNotes()가 정해 준 prevNote를 그대로 존중한다. */
+  var prevTr = null;
   for (var i = 0; i < G.notes.length; i++) {
     var n = G.notes[i];
     n.time = n.t + G.offset;
     if (n.type === 'trace') {
-      var lt = lastTrace[n.lane];
-      if (lt && (n.t - lt.t) >= 0 && (n.t - lt.t) < 0.6) {
-        n.prevTrace = lt.i;
-        n.prevNote = lt.n;
-      } else {
-        n.prevTrace = null;
-        n.prevNote = null;
+      if (!n.prevNote && prevTr && (n.t - prevTr.t) >= 0 && (n.t - prevTr.t) < 0.6) {
+        n.prevTrace = i;
+        n.prevNote = prevTr;
       }
-      lastTrace[n.lane] = { i: i, t: n.t, n: n };
+      if (!n.prevNote) n.prevTrace = null;
+      else if (n.prevTrace == null) n.prevTrace = 0;
+      prevTr = n;
     } else {
       n.prevTrace = null;
       n.prevNote = null;
+      prevTr = null;
     }
     G.typeCounts[n.type]++;
     if (n.t > G.endTime) G.endTime = n.t;
@@ -17296,8 +17342,12 @@ function bossDemoTick(now) {
     d.el.style.transform = 'translate3d(' + x.toFixed(1) + 'px,' + (y - D / 2).toFixed(1) + 'px,0)';
     if (d.rib) {
       var yTail = G.hitY - ((d.holdT - now) / G.approach) * (G.hitY + D);
-      var len = Math.max(D, y - yTail);
+      /* 시연 롱노트도 판정선 아래로 리본을 뻗지 않는다 (엔진 리본과 같은 규칙) */
+      var yHead = y > G.hitY ? G.hitY : y;
+      if (yTail > G.hitY) yTail = G.hitY;
+      var len = Math.max(D, yHead - yTail);
       d.rib.style.width = len.toFixed(1) + 'px';
+      d.rib.style.opacity = len <= D * 1.02 ? '0' : '0.94';
       d.rib.style.transform = 'translate3d(' + laneCenter(d.lane).toFixed(1) + 'px,' +
         (yTail - D / 2).toFixed(1) + 'px,0) rotate(90deg)';
       if (now > d.holdT + 0.4 && d.rib.parentNode) { d.rib.parentNode.removeChild(d.rib); d.rib = null; }
@@ -27978,6 +28028,7 @@ window.__NB = {
   comboMul: function (c) { return 1 + Math.min(c, COMBO_CAP) * COMBO_STEP; },
   buildChartFromSlots: buildChartFromSlots,
   capTraceLanes: function (notes) { return capTraceLanes(notes); },
+  smoothTraceLanes: function (notes) { return smoothTraceLanes(notes); },
   analyzeAudioBuffer: analyzeAudioBuffer,
   chartFromSong: chartFromSong,
   composeSong: composeSong,
