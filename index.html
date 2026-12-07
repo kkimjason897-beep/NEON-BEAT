@@ -7407,17 +7407,27 @@ function laneCenter(lane) { return (lane + 0.5) * G.laneW; }
 /* Pooled per skin+shape: an element in a given pool already carries the right
    markup, so a spawn no longer wipes innerHTML and re-builds the 20-40 node SVG,
    nor re-writes ~30 skin CSS variables — a Hard chart spawns ~10 notes a second. */
-var elPool = {}, ribPool = [];
+var elPool = {}, ribPool = [], poolCount = 0;
 function poolKeyOf(sk, type) { return (sk ? sk.id : '-') + '|' + type; }
 function getEl(key) {
   var a = elPool[key];
   var e = a && a.pop();
-  if (!e) { e = document.createElement('div'); e.className = 'note'; }
+  if (e) poolCount = Math.max(0, poolCount - 1);
+  else { e = document.createElement('div'); e.className = 'note'; }
   return e;
 }
 function putEl(key, e) {
   var a = elPool[key] || (elPool[key] = []);
-  if (a.length < 24) a.push(e);          /* bound the pool: 24 × 39 skins is plenty */
+  /* A bounded pool: at most 24 note elements per skin+shape, 60 in total.  Past
+     that an element is dropped from the DOM instead of being kept hidden, so a
+     long session that cycles through all 70 skins cannot grow the node tree. */
+  if (a.length >= 24 || poolCount >= 60) {
+    var i = a.indexOf(e);
+    if (i >= 0) a.splice(i, 1);
+    if (e.parentNode) e.parentNode.removeChild(e);
+    return;
+  }
+  a.push(e); poolCount++;
 }
 function getRib() {
   var e = ribPool.pop();
