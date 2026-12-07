@@ -621,7 +621,12 @@ body.splash-gone .menu-foot{animation:fadeLift .5s ease-out .12s both}
 #hud{
   flex:0 0 auto;position:relative;z-index:6;
   padding:calc(var(--safe-t) + 0px) 12px 6px;
-  background:linear-gradient(180deg,rgba(7,4,20,.94),rgba(7,4,20,.55) 62%,rgba(7,4,20,0))
+  background:linear-gradient(180deg,rgba(7,4,20,.94),rgba(7,4,20,.55) 62%,rgba(7,4,20,0));
+  /* the HUD gets its own composited layer: score / clock / progress repaints then
+     stay inside this band instead of dirtying the field layer behind it.  On an
+     Android WebView a band that is re-rastered together with the note field shows
+     up as the top bar flickering, and every retile is a frame the WebView drops. */
+  contain:layout style;transform:translateZ(0)
 }
 #progWrap{
   position:relative;height:7px;margin:0 -12px 9px;overflow:hidden;
@@ -632,10 +637,13 @@ body.splash-gone .menu-foot{animation:fadeLift .5s ease-out .12s both}
   position:relative;
   height:100%;width:0%;border-radius:0 7px 7px 0;
   background:linear-gradient(90deg,#2ee6ff,#8b6bff 52%,#ff4fc8);
-  /* the bar width is written ~8×/s (not 60) and the blur stops at 14px: this
-     shadow used to be re-rendered across the whole HUD on every frame */
-  box-shadow:0 0 8px rgba(140,200,255,.9),0 0 14px rgba(255,80,200,.55);
-  transition:width .09s linear
+  /* the bar width is written ~10×/s (not 60) and the blur stops at 14px: this
+     shadow used to be re-rendered across the whole HUD on every frame.
+     NO `transition:width` here — with it the 10 writes/s still animated the width
+     on every one of the 60 frames, so the whole top HUD was re-laid-out and
+     re-rastered continuously (the flickering top bar + a big slice of the lag).
+     A step every ~100ms is under a pixel per step at this size. */
+  box-shadow:0 0 8px rgba(140,200,255,.9),0 0 14px rgba(255,80,200,.55)
 }
 #progBar::after{content:"";position:absolute;right:0;top:0;bottom:0;width:14px;background:linear-gradient(90deg,transparent,#fff);opacity:.5}
 .hud-row{display:flex;align-items:center;gap:10px}
@@ -679,7 +687,10 @@ body.playing #field{touch-action:none}
   flex:1;position:relative;
   background:linear-gradient(180deg,rgba(46,230,255,.055),rgba(24,12,58,.20) 42%,rgba(9,6,24,.60));
   box-shadow:inset 0 0 30px rgba(18,10,52,.65);
-  transition:background .1s,box-shadow .1s
+  /* the lane flash used to FADE its gradient + inset glow over .1s, so a hit
+     re-rastered a full-height lane column on ~6 frames each way.  A flash reads
+     the same when it snaps on for 110ms — and costs two paints instead of twelve. */
+  transition:none
 }
 #laneBg .lz+.lz{border-left:1px solid rgba(120,190,255,.14)}
 #laneBg .lz::before{
@@ -737,7 +748,8 @@ body.playing #field{touch-action:none}
 .note{
   position:absolute;left:0;top:0;border-radius:50%;
   pointer-events:none;opacity:0;display:grid;place-items:center;
-  transition:opacity .12s;
+  /* no opacity transition: a 120ms fade meant every spawning note (and its 54px
+     neon glow) was re-rastered on every frame right as the chart got dense */
   /* translateZ(0) already promotes the falling note; no will-change (a permanent
      hint on 40+ live notes) and NO backface-visibility on an Android WebView —
      the compositor drops / half-clips a backface-hidden layer (see the card note
@@ -793,7 +805,9 @@ body.playing #field{touch-action:none}
 .note.skinned::before,.note.skinned::after{display:none!important}
 .note .nsvg{position:absolute;left:-12.5%;top:-12.5%;width:125%;height:125%;overflow:visible;
   pointer-events:none;display:block}
-.note .nsvg.sp{transform-origin:50% 50%;animation:nbSpin 9s linear infinite}
+/* a spinning halo is stepped at ~10Hz: at 40°/s on a 50px emblem the difference
+   is invisible, while a linear spin re-rastered the whole note 60×/s */
+.note .nsvg.sp{transform-origin:50% 50%;animation:nbSpin 9s steps(90,end) infinite}
 @keyframes nbSpin{from{transform:rotate(0deg)}to{transform:rotate(360deg)}}
 /* 파티클: 적게 — no per-frame filters or spinning on falling notes; the 39
    silhouettes, emblems and neon colours stay exactly the same */
@@ -7302,10 +7316,21 @@ async function prepareTrack(track, level) {
 }
 
 /* ------------------------- field layout ------------------------- */
+/* Cached in-game nodes.  Every one of these used to be looked up with
+   getElementById()/querySelectorAll() on each hit (20+ times a second on a Hard
+   chart) — the HUD band is written on every note, so the lookups are cached once
+   the field is built. */
+var UI = { recs: [], lzs: [] };
+function uiEl(id) {
+  var k = '__' + id;
+  if (!UI[k]) UI[k] = document.getElementById(id);
+  return UI[k];
+}
 function buildField() {
   var bg = document.getElementById('laneBg');
   var rec = document.getElementById('receptors');
   bg.innerHTML = ''; rec.innerHTML = '';
+  UI.lzs = []; UI.recs = [];
   /* receptor accents follow the equipped note skin */
   var cols = skinRecColors();
   var keys = ['D', 'F', 'J', 'K'];
@@ -7324,6 +7349,7 @@ function buildField() {
     pad.appendChild(sp);
     r.appendChild(pad);
     rec.appendChild(r);
+    UI.lzs.push(lz); UI.recs.push(r);
   }
   var ring = G.ringD || 46;
   rec.style.setProperty('--ring', ring + 'px');
@@ -7334,6 +7360,15 @@ function layout() {
   var field = document.getElementById('field');
   var w = field.clientWidth, h = field.clientHeight;
   G.fieldW = w; G.fieldH = h; G.laneW = w / 4;
+  /* one layout read here feeds laneFromX() and the boss/PvP HUD bars for the
+     whole run — a pointerdown used to call getBoundingClientRect() on every
+     touch, which forces a synchronous layout on the WebView UI thread. */
+  G.fieldLeft = field.offsetLeft || 0;
+  G.fieldTop = field.offsetTop || 0;
+  G.gameH = (() => {
+    var g = document.getElementById('game');
+    return g ? (g.clientHeight || window.innerHeight) : window.innerHeight;
+  })();
 
   /* circular notes: diameter follows the lane width, the ring is a touch bigger */
   G.noteD = clamp(Math.round(G.laneW * 0.58), 22, 54);
@@ -7369,11 +7404,20 @@ function layout() {
 function laneCenter(lane) { return (lane + 0.5) * G.laneW; }
 
 /* ------------------------- note elements ------------------------- */
-var elPool = [], ribPool = [];
-function getEl() {
-  var e = elPool.pop();
+/* Pooled per skin+shape: an element in a given pool already carries the right
+   markup, so a spawn no longer wipes innerHTML and re-builds the 20-40 node SVG,
+   nor re-writes ~30 skin CSS variables — a Hard chart spawns ~10 notes a second. */
+var elPool = {}, ribPool = [];
+function poolKeyOf(sk, type) { return (sk ? sk.id : '-') + '|' + type; }
+function getEl(key) {
+  var a = elPool[key];
+  var e = a && a.pop();
   if (!e) { e = document.createElement('div'); e.className = 'note'; }
   return e;
+}
+function putEl(key, e) {
+  var a = elPool[key] || (elPool[key] = []);
+  if (a.length < 24) a.push(e);          /* bound the pool: 24 × 39 skins is plenty */
 }
 function getRib() {
   var e = ribPool.pop();
@@ -7383,19 +7427,15 @@ function getRib() {
 }
 function spawnNote(n) {
   var D = G.noteD;
+  var sk = equippedSkin();
+  var pk = poolKeyOf(sk, n.type);
   if (!n.el) {
-    n.el = getEl();
+    n.el = getEl(pk);
+    n.el.__poolKey = pk;
     document.getElementById('notesLayer').appendChild(n.el);
   }
   var el = n.el;
-  var sk = equippedSkin();
-  /* pooled element: rebuild its class, markup and skin colours on every spawn.
-     The art below belongs to applySkinVars(), so the previous spawn's svg and
-     the cached skin key are wiped first — otherwise a reused element with the
-     same skin+type kept the empty markup and that note never showed up. */
   el.className = 'note ' + n.type;
-  el.innerHTML = '';
-  el.__skKey = '';
   el.style.height = D + 'px';
   el.style.width = D + 'px';
   el.style.borderRadius = n.type === 'flick' ? '0' : '50%';
@@ -7404,7 +7444,9 @@ function spawnNote(n) {
   if (sk) el.classList.add('skinned');
   else if (n.type === 'flick') {
     /* default (unskinned) flick: the flat CSS house cap carries this ▲ */
-    el.innerHTML = '<span class="chev">▲</span>';
+    if (el.__poolKey !== pk || !el.querySelector('.chev')) {
+      el.innerHTML = '<span class="chev">▲</span>';
+    }
     var ch = el.querySelector('.chev');
     if (ch) ch.style.fontSize = Math.round(D * 0.52) + 'px';
   }
@@ -7429,7 +7471,7 @@ function releaseNote(n, delay) {
       el.classList.add('gone');
       el.style.opacity = '0';
       if (n.el === el) n.el = null;
-      elPool.push(el);
+      putEl(el.__poolKey || '', el);
     }, delay || 0);
   }
   if (n.rib) {
@@ -7608,67 +7650,112 @@ var fxLive = 0;
 /* the hit effect scales with the equipped skin's tier (see hitFx() in 46) */
 function burst(lane, tier, type) {
   fxLive = FX_LIVE;
-  hitFx(document.getElementById('field'), laneCenter(lane), G.hitY, G.noteD, tier, type);
+  hitFx(uiEl('field'), laneCenter(lane), G.hitY, G.noteD, tier, type);
   fxLive = FX_LIVE;
 }
 
-var judgeTimer = 0;
+/* the judgment / gain pops restart by re-adding `.show` on the NEXT frame instead
+   of from `void el.offsetWidth`: that read forced a synchronous layout on every
+   single note (two per hit, ~20 a second on Hard) — a guaranteed dropped frame in
+   the Android WebView, and it also dirtied the HUD while the field was moving. */
+var judgeTimer = 0, judgeRaf = 0;
 function showJudge(text, tier) {
-  var j = document.getElementById('judge');
+  var j = uiEl('judge');
+  if (!j) return;
   j.textContent = text;
   j.className = 't' + tier;
-  void j.offsetWidth;
-  j.classList.add('show');
+  if (judgeRaf) cancelAnimationFrame(judgeRaf);
+  judgeRaf = requestAnimationFrame(function () {
+    judgeRaf = 0;
+    j.classList.add('show');
+  });
   clearTimeout(judgeTimer);
   judgeTimer = setTimeout(function () { j.classList.remove('show'); }, 430);
 }
 
+var comboPopT = 0;
 function updateCombo() {
-  var w = document.getElementById('comboWrap');
-  var num = document.getElementById('comboNum');
-  var mul = document.getElementById('comboMul');
+  var w = uiEl('comboWrap');
+  var num = uiEl('comboNum');
+  if (!w || !num) return;
   if (G.combo >= 2) {
-    w.classList.add('on');
+    if (!w.classList.contains('on')) w.classList.add('on');
     num.textContent = G.combo;
+    var mul = uiEl('comboMul');
     if (mul) mul.textContent = '×' + (1 + Math.min(G.combo, COMBO_CAP) * COMBO_STEP).toFixed(2);
-    if (G.combo >= COMBO_CAP) w.classList.add('mulmax'); else w.classList.remove('mulmax');
+    if (G.combo >= COMBO_CAP) { if (!w.classList.contains('mulmax')) w.classList.add('mulmax'); }
+    else if (w.classList.contains('mulmax')) w.classList.remove('mulmax');
     num.classList.add('pop');
-    setTimeout(function () { num.classList.remove('pop'); }, 70);
+    clearTimeout(comboPopT);
+    comboPopT = setTimeout(function () { num.classList.remove('pop'); }, 70);
   } else {
     w.classList.remove('on');
     w.classList.remove('mulmax');
   }
 }
 
-var gainTimer = 0;
+var gainTimer = 0, gainRaf = 0;
 function showGain(amount) {
-  var el = document.getElementById('gainPop');
+  var el = uiEl('gainPop');
   if (!el) return;
   el.textContent = '+' + fmt(amount);
   el.classList.remove('show');
-  void el.offsetWidth;
-  el.classList.add('show');
+  if (gainRaf) cancelAnimationFrame(gainRaf);
+  gainRaf = requestAnimationFrame(function () {
+    gainRaf = 0;
+    el.classList.add('show');
+  });
   clearTimeout(gainTimer);
   gainTimer = setTimeout(function () { el.classList.remove('show'); }, 500);
 }
 
+/* lane flashes are cleared from the frame loop by deadline, not with a setTimeout
+   per hit: two timers per note (plus two querySelectorAll) added up to ~40 timers
+   and 20 DOM queries a second on a dense Hard chart. */
+var laneFlashT = [0, 0, 0, 0], recFlashT = [0, 0, 0, 0];
+function nowMs() {
+  return (window.performance && performance.now) ? performance.now() : Date.now();
+}
 function flashLane(lane) {
-  var recs = document.querySelectorAll('#receptors .rec');
-  var bgs = document.querySelectorAll('#laneBg .lz');
-  if (recs[lane]) {
-    recs[lane].classList.add('hit');
-    setTimeout(function () { recs[lane].classList.remove('hit'); }, 95);
+  var t = nowMs();
+  var rec = UI.recs[lane];
+  if (rec) {
+    if (!rec.classList.contains('hit')) rec.classList.add('hit');
+    recFlashT[lane] = t + 95;
   }
-  if (bgs[lane]) {
-    bgs[lane].classList.add('on');
-    setTimeout(function () { bgs[lane].classList.remove('on'); }, 110);
+  var lz = UI.lzs[lane];
+  if (lz) {
+    if (!lz.classList.contains('on')) lz.classList.add('on');
+    laneFlashT[lane] = t + 110;
+  }
+}
+function clearLaneFlashes(nowMs) {
+  for (var i = 0; i < 4; i++) {
+    if (recFlashT[i] && nowMs >= recFlashT[i]) {
+      recFlashT[i] = 0;
+      if (UI.recs[i]) UI.recs[i].classList.remove('hit');
+    }
+    if (laneFlashT[i] && nowMs >= laneFlashT[i]) {
+      laneFlashT[i] = 0;
+      if (UI.lzs[i]) UI.lzs[i].classList.remove('on');
+    }
   }
 }
 
+var hudScoreLast = -1, hudAccLast = -1;
 function updateHud() {
-  document.getElementById('score').textContent = fmt(G.score);
   var acc = G.judged ? (G.counts.perfect + G.counts.great * 0.7 + G.counts.good * 0.4) / G.judged * 100 : 100;
-  document.getElementById('acc').textContent = acc.toFixed(1) + '%';
+  if (G.score !== hudScoreLast) {
+    hudScoreLast = G.score;
+    var s = uiEl('score');
+    if (s) s.textContent = fmt(G.score);
+  }
+  var a10 = Math.round(acc * 10);
+  if (a10 !== hudAccLast) {
+    hudAccLast = a10;
+    var a = uiEl('acc');
+    if (a) a.textContent = acc.toFixed(1) + '%';
+  }
   return acc;
 }
 
@@ -7678,6 +7765,7 @@ function frame() {
   if (G.state !== 'playing') return;
   G.raf = requestAnimationFrame(frame);
   var now = songTime();
+  clearLaneFlashes(nowMs());
 
   while (G.spawnIdx < G.notes.length && G.notes[G.spawnIdx].time - now < G.approach + 0.05) {
     var nn = G.notes[G.spawnIdx];
@@ -7709,21 +7797,30 @@ function frame() {
   }
   G.active = keep;
 
-  /* progress bar + clock: ~8 writes a second instead of one per frame.  The bar
+  /* progress bar + clock: ~10 writes a second instead of one per frame.  The bar
      carries a blurred glow shadow, so a 60fps width write re-rastered the whole
-     top HUD 60 times a second for a change of 0.16% — invisible, but a real part
-     of the GPU load that blacked out screen bands on a dense Hard chart. */
-  if (!(now - hudLast < 0.12) || now < hudLast) {
+     top HUD 60 times a second for a change of 0.16% — invisible, but it was the
+     biggest single GPU cost of a run (and, together with the CSS width
+     transition that used to smooth those steps, the reason the top bar flickered). */
+  if (!(now - hudLast < 0.1) || now < hudLast) {
     hudLast = now;
     var prog = clamp(now / Math.max(0.001, G.endTime), 0, 1);
-    document.getElementById('progBar').style.width = (prog * 100).toFixed(1) + '%';
-    var pt = document.getElementById('progTime');
-    if (pt) pt.textContent = mmss(Math.max(0, now)) + ' / ' + mmss(G.endTime);
+    var pw = (prog * 100).toFixed(1);
+    if (pw !== G.progW) {
+      G.progW = pw;
+      var pb = uiEl('progBar');
+      if (pb) pb.style.width = pw + '%';
+    }
+    var pt = uiEl('progTime');
+    if (pt) {
+      var ts = mmss(Math.max(0, now)) + ' / ' + mmss(G.endTime);
+      if (ts !== G.progTime) { G.progTime = ts; pt.textContent = ts; }
+    }
   }
 
   if (!G.readyShown && G.firstNote && now > G.firstNote - 0.05) {
     G.readyShown = true;
-    document.getElementById('ready').classList.remove('on');
+    uiEl('ready').classList.remove('on');
   }
   if (now > G.endTime) { finishGame(); }
 }
@@ -7750,7 +7847,7 @@ function resetGame() {
     if (G.notes[i].el) {
       G.notes[i].el.classList.remove('show');
       G.notes[i].el.classList.add('gone');
-      elPool.push(G.notes[i].el);
+      putEl(G.notes[i].el.__poolKey || '', G.notes[i].el);
       G.notes[i].el = null;
     }
     if (G.notes[i].rib) {
@@ -7761,7 +7858,13 @@ function resetGame() {
     }
   }
   G.notes = []; G.active = []; G.spawnIdx = 0;
-  hudLast = -1;
+  hudLast = -1; hudScoreLast = -1; hudAccLast = -1;
+  G.progW = null; G.progTime = null;
+  laneFlashT = [0, 0, 0, 0]; recFlashT = [0, 0, 0, 0];
+  for (var lf = 0; lf < 4; lf++) {
+    if (UI.recs[lf]) UI.recs[lf].classList.remove('hit');
+    if (UI.lzs[lf]) UI.lzs[lf].classList.remove('on');
+  }
   G.score = 0; G.combo = 0; G.maxCombo = 0; G.judged = 0;
   G.counts = { perfect: 0, great: 0, good: 0, miss: 0 };
   G.typeCounts = { tap: 0, flick: 0, trace: 0 };
@@ -7774,7 +7877,8 @@ function resetGame() {
   document.getElementById('comboWrap').classList.remove('on');
   document.getElementById('comboWrap').classList.remove('mulmax');
   document.getElementById('judge').classList.remove('show');
-  document.getElementById('progBar').style.width = '0%';
+  var pb0 = document.getElementById('progBar');
+  if (pb0) pb0.style.width = '0%';
   document.getElementById('score').textContent = '0';
   document.getElementById('acc').textContent = '100.0%';
   var pt = document.getElementById('progTime');
@@ -7932,7 +8036,8 @@ function finishGame() {
   stopAudio();
   cancelAnimationFrame(G.raf);
   setPlayingBody(false);
-  document.getElementById('progBar').style.width = '100%';
+  var pbF = document.getElementById('progBar');
+  if (pbF) pbF.style.width = '100%';
   var acc = G.judged ? (G.counts.perfect + G.counts.great * 0.7 + G.counts.good * 0.4) / G.judged * 100 : 0;
   var rank;
   if (G.counts.miss === 0 && acc > 99.5) rank = 'S+';
@@ -7974,10 +8079,16 @@ function finishGame() {
 }
 
 /* ------------------------- input ------------------------- */
+/* The field box is cached by layout(): on a real device a getBoundingClientRect()
+   here runs on every pointerdown/move, and each one forces the WebView to flush
+   layout before the touch can be judged — visible as input lag while sliding. */
 function laneFromX(x) {
-  var field = document.getElementById('field');
-  var r = field.getBoundingClientRect();
-  return clamp(Math.floor((x - r.left) / (r.width / 4)), 0, 3);
+  if (G.fieldW == null) {
+    var f = document.getElementById('field');
+    var r = f.getBoundingClientRect();
+    G.fieldLeft = r.left; G.fieldW = r.width; G.laneW = r.width / 4;
+  }
+  return clamp(Math.floor((x - (G.fieldLeft || 0)) / Math.max(1, G.laneW)), 0, 3);
 }
 
 function bindInput() {
@@ -17501,16 +17612,23 @@ function bossHpPaint() {
   if (fill) fill.style.width = v.toFixed(1) + '%';
   if (pct) pct.textContent = bossPct(v);
 }
+var hpCells = null, hpHitRaf = 0;
 function bossMyHpPaint(hitIdx) {
   var b = G.boss;
   if (!b) return;
-  var cells = document.querySelectorAll('#myHpCells i');
+  if (!hpCells || !hpCells.length || !hpCells[0].isConnected) hpCells = document.querySelectorAll('#myHpCells i');
+  var cells = hpCells;
   for (var i = 0; i < cells.length; i++) {
     cells[i].classList.toggle('off', i >= b.myHp);
     if (i === hitIdx) {
       cells[i].classList.remove('hit');
-      void cells[i].offsetWidth;
-      cells[i].classList.add('hit');
+      (function (c) {
+        if (hpHitRaf) cancelAnimationFrame(hpHitRaf);
+        hpHitRaf = requestAnimationFrame(function () {
+          hpHitRaf = 0;
+          c.classList.add('hit');          /* restart the pop without a forced layout */
+        });
+      })(cells[i]);
     }
   }
   var now = document.getElementById('myHpNow');
@@ -17534,16 +17652,23 @@ function bossTurnClass(phase) {
   gs.classList.toggle('yourTurn', phase === 'player');
 }
 
+var bossMyTop = -1, bossMyH = 0;
 function bossLayoutSync() {
   var game = document.getElementById('game'), field = document.getElementById('field'),
       my = document.getElementById('myHpWrap');
   if (!game || !field || !my) return;
-  /* 필드는 턴과 상관없이 항상 전체 화면 — MY HP 바는 언제나 판정선 바로 아래 */
-  var gh = game.clientHeight || window.innerHeight;
-  var myH = my.offsetHeight || 16;
-  var top = field.offsetTop + G.hitY + G.ringD / 2 + 4;
-  my.style.top = Math.round(Math.min(top, gh - myH - 8)) + 'px';
-  bossLayoutLast = field.clientHeight;
+  /* 필드는 턴과 상관없이 항상 전체 화면 — MY HP 바는 언제나 판정선 바로 아래.
+     이 함수는 보스전 내내 매 프레임 돈다. 예전엔 game.clientHeight ·
+     my.offsetHeight · field.offsetTop · field.clientHeight 를 읽고 my.style.top 을
+     썼으므로 초당 60회 동기 레이아웃이 강제됐다(웹뷰 UI 스레드에서 곧바로 렉).
+     이제 layout() 이 재 둔 값을 쓰고, 값이 바뀔 때만 쓴다. */
+  if (!bossMyH) { var mh = my.offsetHeight; if (mh) bossMyH = mh; }
+  var gh = G.gameH || game.clientHeight || window.innerHeight;
+  var myH = bossMyH || 16;
+  var top = (G.fieldTop || 0) + G.hitY + G.ringD / 2 + 4;
+  var y = Math.round(Math.min(top, gh - myH - 8));
+  if (y !== bossMyTop) { bossMyTop = y; my.style.top = y + 'px'; }
+  bossLayoutLast = G.fieldH || field.clientHeight;
 }
 
 /* 3 · 2 · 1 · BATTLE! — 곡의 2마디 인트로(3.84초)를 그대로 카운트다운으로 쓴다 */
@@ -22057,14 +22182,17 @@ function pvpTurnDamage(charId, counts, totalNotes) {
 }
 
 /* MY HP 바는 판정선 바로 아래 — 보스전과 같은 위치 규칙 */
+var pvpMyTop = -1, pvpMyH = 0;
 function pvpLayoutSync() {
-  var game = document.getElementById('game'), field = document.getElementById('field'),
-      my = document.getElementById('pvpMyHpWrap');
-  if (!game || !field || !my || !my.offsetHeight) return;
-  var gh = game.clientHeight || window.innerHeight;
-  var myH = my.offsetHeight || 16;
-  var top = field.offsetTop + G.hitY + G.ringD / 2 + 4;
-  my.style.top = Math.round(Math.min(top, gh - myH - 8)) + 'px';
+  var my = document.getElementById('pvpMyHpWrap');
+  if (!my) return;
+  /* PvP 배틀 내내 매 프레임 — 보스전과 같은 이유로 캐시된 값만 쓴다 */
+  if (!pvpMyH) { var mh = my.offsetHeight; if (mh) pvpMyH = mh; }
+  var gh = G.gameH || window.innerHeight;
+  var myH = pvpMyH || 16;
+  var top = (G.fieldTop || 0) + G.hitY + G.ringD / 2 + 4;
+  var y = Math.round(Math.min(top, gh - myH - 8));
+  if (y !== pvpMyTop) { pvpMyTop = y; my.style.top = y + 'px'; }
   if (typeof pvpEmotePlace === 'function') pvpEmotePlace();
 }
 function pvpBattleBegin(trackId, seed, opts) {
@@ -23293,11 +23421,9 @@ function pvpEmotePlace() {
   }
   if (box) box.style.bottom = '';
   if (layer) layer.style.bottom = '';
-  var field = document.getElementById('field');
-  var top = field ? field.getBoundingClientRect().top : 0;
-  var y = Math.max(0, Math.round(top + 2));
-  if (box) box.style.top = y + 'px';
-  if (layer) layer.style.top = (y + 30) + 'px';
+  var y = Math.max(0, Math.round((G.fieldTop || 0) + 2));
+  if (box && box._t !== y) { box._t = y; box.style.top = y + 'px'; }
+  if (layer && layer._t !== y) { layer._t = y; layer.style.top = (y + 30) + 'px'; }
   return true;
 }
 function pvpEmoteSync() {
